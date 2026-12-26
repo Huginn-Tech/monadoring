@@ -67,7 +67,7 @@ This alerting/monitoring system <strong>does not require a Monad Node</strong>. 
 <details>
 <summary><strong>🌐 Monad Validator API</strong></summary>
 <br>
-All validator events are fetched from <a href="https://monval.huginn.tech/monad-validator-api">Monad Validator API</a>. It also passes on the node status the Monad Foundation publishes about every five minutes.
+All validator events are fetched from <a href="https://monval.huginn.tech/monad-validator-api">Monad Validator API</a>. Node sync and version status come from the Monad Foundation's public validator data, renewed about every five minutes.
 </details>
 
 Supports both Mainnet and Testnet.

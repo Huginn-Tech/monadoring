@@ -4,7 +4,8 @@
 import { sendLifecycleNotifications, sendRpcAlert, sendTelegramAlert, sendDiscordAlert, sendSlackAlert, sendNotice, statusChangeLine, sendPagerDutyAlert } from '@/lib/alerts'
 import type { SetState } from '@/lib/alerts'
 import { parseRpcConfig } from '@/lib/api'
-import { foundationLine, parseFoundation, trackFoundation } from '@/lib/foundation'
+import { foundationLine, trackFoundation } from '@/lib/foundation'
+import { foundationStatuses, pollFoundation } from '@/lib/foundation-feed'
 import type { FoundationState } from '@/lib/foundation'
 
 let shutdownHandlersRegistered = false
@@ -41,6 +42,7 @@ function runExclusive(label: string, busy: { running: boolean }, fn: () => Promi
 }
 const missedBlockCheckBusy = { running: false }
 const rpcHealthCheckBusy = { running: false }
+const foundationCheckBusy = { running: false }
 const validatorBlockStates: Map<string, ValidatorBlockState> = new Map()
 
 // Track where each validator stands in the active set
@@ -725,8 +727,6 @@ async function checkValidatorStatus(
     const newest = data.uptime.newest_event_timestamp
     apiData[network].freshAt = typeof newest === 'number' ? newest * 1000 : Date.now()
 
-    await checkFoundation(validatorId, network, validatorName, data.uptime.foundation)
-
     const reported = SET_STATES.includes(data.uptime.set_state) ? data.uptime.set_state : data.uptime.status
     if (!SET_STATES.includes(reported)) return
     const currentStatus = reported as SetState
@@ -766,10 +766,9 @@ async function checkValidatorStatus(
 async function checkFoundation(
   validatorId: string,
   network: 'mainnet' | 'testnet',
-  validatorName: string,
-  raw: unknown
+  validatorName: string
 ) {
-  const status = parseFoundation(raw)
+  const status = foundationStatuses()[network][validatorId]
   if (!cachedConfig || !status) return
 
   const key = `${validatorId}-${network}`
@@ -831,20 +830,37 @@ async function fetchEpoch(network: 'mainnet' | 'testnet'): Promise<number | null
 async function runMissedBlockCheck() {
   if (!cachedConfig) return
 
-  const configured = { mainnet: process.env.MAINNET_VALIDATORS, testnet: process.env.TESTNET_VALIDATORS }
-
   for (const network of ['mainnet', 'testnet'] as const) {
-    const validatorIds = (configured[network] || '').split(',').map(s => s.trim()).filter(Boolean)
-    if (validatorIds.length === 0) continue
+    const ids = validatorIds(network)
+    if (ids.length === 0) continue
 
     const epoch = await fetchEpoch(network)
-    for (const validatorId of validatorIds) {
+    for (const validatorId of ids) {
       const name = (await getValidatorName(network, validatorId)) || validatorId
       await checkValidatorMissedBlocks(validatorId, network, name)
       await checkValidatorStatus(validatorId, network, name, epoch)
     }
     await checkApiData(network)
   }
+}
+
+const validatorIds = (network: 'mainnet' | 'testnet') =>
+  ((network === 'mainnet' ? process.env.MAINNET_VALIDATORS : process.env.TESTNET_VALIDATORS) || '')
+    .split(',').map(s => s.trim()).filter(Boolean)
+
+async function runFoundationCheck() {
+  for (const network of ['mainnet', 'testnet'] as const) {
+    const ids = validatorIds(network)
+    if (ids.length === 0) continue
+    await pollFoundation(network, ids)
+    for (const id of ids) await checkFoundation(id, network, (await getValidatorName(network, id)) || id)
+  }
+}
+
+function startFoundationMonitoring() {
+  const run = () => runExclusive('Foundation check', foundationCheckBusy, runFoundationCheck)
+  run()
+  setInterval(run, 60 * 1000)
 }
 
 // Start missed block monitoring
@@ -875,5 +891,6 @@ export async function register() {
     registerShutdownHandlers()
     startRpcHealthMonitoring()
     startMissedBlockMonitoring()
+    startFoundationMonitoring()
   }
 }

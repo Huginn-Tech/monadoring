@@ -1,5 +1,5 @@
-// Node status the Monad Foundation publishes about every five minutes, as the
-// validator API passes it on for one validator (uptime.foundation).
+// Node status the Monad Foundation publishes for every validator, about every
+// five minutes. foundation-feed.ts reads it.
 
 export interface FoundationStatus {
   /** Why the status is not green, e.g. out_of_sync, wrong_version, no_metrics. */
@@ -11,22 +11,13 @@ export interface FoundationStatus {
   generated_at: number
 }
 
+/** By network, then by validator as written in the configuration. */
+export type FoundationByNetwork = Record<'mainnet' | 'testnet', Record<string, FoundationStatus>>
+
 const STALE_AFTER_SECONDS = 20 * 60
 
 export function isStale(status: FoundationStatus): boolean {
   return Date.now() / 1000 - status.generated_at > STALE_AFTER_SECONDS
-}
-
-export function parseFoundation(raw: unknown): FoundationStatus | null {
-  const f = raw as Record<string, unknown> | null | undefined
-  if (!f || !Number.isSafeInteger(f.generated_at) || !Array.isArray(f.reasons)) return null
-  return {
-    reasons: f.reasons.filter((r): r is string => typeof r === 'string' && /^[a-z0-9_]{1,40}$/.test(r)),
-    in_sync: typeof f.in_sync === 'boolean' ? f.in_sync : null,
-    expected_version:
-      typeof f.expected_version === 'string' && /^[0-9A-Za-z.+-]{1,40}$/.test(f.expected_version) ? f.expected_version : null,
-    generated_at: f.generated_at as number
-  }
 }
 
 // Publications in a row that must show a reason before it is reported. Metrics

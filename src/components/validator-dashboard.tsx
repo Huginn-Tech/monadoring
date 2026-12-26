@@ -4,7 +4,7 @@ import * as React from "react"
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react"
 import { ThemeProvider as NextThemesProvider, useTheme } from "next-themes"
 import { fetchBlockHeight, evaluateRpcHealth, parseRpcConfig, fetchUptimeStats, fetchHistory, type RpcHealthState, type ValidatorStatus } from "@/lib/api"
-import { isStale, parseFoundation, type FoundationStatus } from "@/lib/foundation"
+import { isStale, type FoundationByNetwork, type FoundationStatus } from "@/lib/foundation"
 
 // ============ EXPORTS ============
 export function ThemeProvider({ children, ...props }: { children: React.ReactNode; [key: string]: unknown }) {
@@ -30,7 +30,6 @@ interface ValidatorState {
   missed: number
   blocks: Block[]
   status: ValidatorStatus | "unknown"
-  foundation: FoundationStatus | null
 }
 
 interface RpcState {
@@ -71,6 +70,7 @@ function readSavedRpcIndex(key: string, count: number): number {
 
 const DISPLAY_BLOCKS = 50
 const RPC_CHECK_INTERVAL = 600000 // 10 minutes - for secondary RPCs liveliness check
+const FOUNDATION_POLL_INTERVAL = 60000 // 1 minute - the source renews about every 5
 const DATA_POLL_INTERVAL = 2000 // 2 seconds - for primary RPC height polling
 const PRIMARY_RECOVERY_INTERVAL = 300000 // 5 minutes - check if primary is back online
 const FAILOVER_THRESHOLD = 30 // After 30 polls (1 minute) of issues, failover to secondary
@@ -260,8 +260,8 @@ function RpcStat({ rpcs }: { rpcs: RpcState[] }) {
   )
 }
 
-// Hidden when the validator API has no Foundation record for the validator.
-function NodeSyncStat({ foundation }: { foundation: FoundationStatus | null }) {
+// Hidden when the Foundation does not list the validator.
+function NodeSyncStat({ foundation }: { foundation?: FoundationStatus }) {
   if (!foundation) return null
   const [text, className] =
     foundation.in_sync === null ? ["No metrics", "mute"] : foundation.in_sync ? ["In sync", ""] : ["Out of sync", "bad"]
@@ -270,10 +270,14 @@ function NodeSyncStat({ foundation }: { foundation: FoundationStatus | null }) {
     : <Stat label="Node Sync" className={className}>{text}</Stat>
 }
 
-function ValidatorCard({ validator: v, rpcs, showMoniker }: { validator: ValidatorState; rpcs: RpcState[]; showMoniker: boolean }) {
+function ValidatorCard({ validator: v, rpcs, foundation: f, showMoniker }: {
+  validator: ValidatorState
+  rpcs: RpcState[]
+  foundation?: FoundationStatus
+  showMoniker: boolean
+}) {
   const live = v.height > 0
   const uptime = live ? v.uptime : null
-  const f = v.foundation
   const updateTo = f && !isStale(f) && f.reasons.includes("wrong_version") ? f.expected_version : null
   return (
     <article className="surface card">
@@ -349,6 +353,20 @@ export function ValidatorDashboard() {
     loading: true,
     error: null
   })
+
+  // Kept when a request fails; the card greys it once it is too old
+  const [foundation, setFoundation] = useState<FoundationByNetwork | null>(null)
+  useEffect(() => {
+    const load = async () => {
+      try {
+        const res = await fetch("/foundation")
+        if (res.ok) setFoundation(await res.json())
+      } catch {}
+    }
+    load()
+    const interval = setInterval(load, FOUNDATION_POLL_INTERVAL)
+    return () => clearInterval(interval)
+  }, [])
 
   const mainnetRpcConfigs = useMemo(() => parseRpcConfig(CONFIG.mainnetRpcs), [])
   const testnetRpcConfigs = useMemo(() => parseRpcConfig(CONFIG.testnetRpcs), [])
@@ -529,8 +547,7 @@ export function ValidatorDashboard() {
             round: h.round,
             status: h.status === "timeout" ? "missed" : "finalized"
           })),
-          status: uptimeData?.status ?? "unknown",
-          foundation: parseFoundation(uptimeData?.foundation)
+          status: uptimeData?.status ?? "unknown"
         }
       }
 
@@ -548,8 +565,7 @@ export function ValidatorDashboard() {
           uptime: null,
           missed: 0,
           blocks: [],
-          status: "unknown",
-          foundation: null
+          status: "unknown"
         })
       }
 
@@ -636,6 +652,7 @@ export function ValidatorDashboard() {
               key={`${v.network}-${v.id}`}
               validator={v}
               rpcs={v.network === "mainnet" ? state.mainnetRpcs : state.testnetRpcs}
+              foundation={foundation?.[v.network][v.id]}
               showMoniker={state.validators.filter(o => o.network === v.network).length > 1}
             />
           ))}
