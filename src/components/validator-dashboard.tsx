@@ -1,11 +1,10 @@
 "use client"
 
 import * as React from "react"
-import { useState, useEffect, useCallback, useRef, useMemo } from "react"
-import { ThemeProvider as NextThemesProvider, useTheme as useNextTheme } from "next-themes"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { RefreshCw, Moon, Sun } from "lucide-react"
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react"
+import { ThemeProvider as NextThemesProvider, useTheme } from "next-themes"
 import { fetchBlockHeight, evaluateRpcHealth, parseRpcConfig, fetchUptimeStats, fetchHistory, type RpcHealthState, type ValidatorStatus } from "@/lib/api"
+import { isStale, type FoundationByNetwork, type FoundationStatus } from "@/lib/foundation"
 
 // ============ EXPORTS ============
 export function ThemeProvider({ children, ...props }: { children: React.ReactNode; [key: string]: unknown }) {
@@ -13,7 +12,7 @@ export function ThemeProvider({ children, ...props }: { children: React.ReactNod
 }
 
 // ============ TYPES ============
-type BlockStatus = "finalized" | "missed" | "no-data"
+type BlockStatus = "finalized" | "missed"
 
 interface Block {
   height: number | null
@@ -27,7 +26,7 @@ interface ValidatorState {
   name: string
   moniker: string
   height: number
-  uptime: number
+  uptime: number | null
   missed: number
   blocks: Block[]
   status: ValidatorStatus | "unknown"
@@ -71,211 +70,282 @@ function readSavedRpcIndex(key: string, count: number): number {
 
 const DISPLAY_BLOCKS = 50
 const RPC_CHECK_INTERVAL = 600000 // 10 minutes - for secondary RPCs liveliness check
+const FOUNDATION_POLL_INTERVAL = 60000 // 1 minute - the source renews about every 5
 const DATA_POLL_INTERVAL = 2000 // 2 seconds - for primary RPC height polling
 const PRIMARY_RECOVERY_INTERVAL = 300000 // 5 minutes - check if primary is back online
 const FAILOVER_THRESHOLD = 30 // After 30 polls (1 minute) of issues, failover to secondary
 
 // ============ COMPONENTS ============
-function useTheme() {
-  const { resolvedTheme, setTheme } = useNextTheme()
+type RoundState = BlockStatus | "last" | "none"
+
+const ROUND_LABEL: Record<RoundState, string> = {
+  finalized: "Finalized",
+  missed: "Missed",
+  last: "Last Finalized",
+  none: "No Data"
+}
+
+// Placed above its anchor and kept inside the content column. `after` is an
+// element it must not cover, unless the screen is too narrow to avoid it.
+function Tip({ anchor, after, onClose, children }: {
+  anchor: () => Element | null | undefined
+  after?: React.RefObject<HTMLElement | null>
+  onClose: () => void
+  children: React.ReactNode
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    const el = anchor()
+    const column = document.querySelector(".rounds")
+    if (!ref.current || !el || !column) return
+    const a = el.getBoundingClientRect()
+    const t = ref.current.getBoundingClientRect()
+    const c = column.getBoundingClientRect()
+    const min = after?.current && window.innerWidth > 760 ? after.current.getBoundingClientRect().right + 12 : c.left
+    const x = Math.min(Math.max(min, a.left + a.width / 2 - t.width / 2), c.right - t.width)
+    ref.current.style.transform = `translate(${Math.round(x)}px, ${Math.round(a.top - t.height - 8)}px)`
+    ref.current.style.visibility = "visible"
+  })
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose() }
+    window.addEventListener("scroll", onClose, { passive: true })
+    window.addEventListener("keydown", onKey)
+    return () => {
+      window.removeEventListener("scroll", onClose)
+      window.removeEventListener("keydown", onKey)
+    }
+  }, [onClose])
+
+  return <div className="tip" role="tooltip" ref={ref}>{children}</div>
+}
+
+function useTip() {
+  const [open, setOpen] = useState(false)
+  const close = useCallback(() => setOpen(false), [])
   return {
-    theme: (resolvedTheme || "dark") as "dark" | "light",
-    toggleTheme: () => setTheme(resolvedTheme === "dark" ? "light" : "dark")
-  }
-}
-
-function StatusLegend({ isDark }: { isDark: boolean }) {
-  return (
-    <div className={`flex items-center gap-4 text-[13px] ${isDark ? "text-zinc-300" : "text-zinc-600"}`}>
-      <div className="flex items-center gap-1.5">
-        <div className="w-2 h-2 rounded-sm bg-emerald-500" />
-        <span className="font-medium">Finalized</span>
-      </div>
-      <div className="flex items-center gap-1.5">
-        <div className="w-2 h-2 rounded-sm bg-red-500" />
-        <span className="font-medium">Missed</span>
-      </div>
-      <div className="flex items-center gap-1.5">
-        <div className="w-2 h-2 rounded-sm bg-indigo-500" />
-        <span className="font-medium">Last Finalized</span>
-      </div>
-      <div className="flex items-center gap-1.5">
-        <div className={`w-2 h-2 rounded-sm ${isDark ? "bg-zinc-800" : "bg-zinc-200"}`} />
-        <span className="font-medium">No Data</span>
-      </div>
-    </div>
-  )
-}
-
-function ValidatorStatusIndicator({ validator }: { validator: ValidatorState }) {
-  const lastBlock = validator.blocks.length > 0 ? validator.blocks[validator.blocks.length - 1] : null
-  const isCurrentlyOnline = lastBlock?.status === "finalized"
-
-  let color = "bg-emerald-500"
-  let showPing = true
-  let tooltip = "Validator is online"
-
-  if (validator.blocks.length === 0 || validator.height === 0) {
-    color = "bg-gray-500"
-    showPing = false
-    tooltip = "No data available"
-  } else if (!isCurrentlyOnline && validator.missed >= 50) {
-    color = "bg-red-500"
-    showPing = false
-    tooltip = `Critical: ${validator.missed} blocks missed in 24hr`
-  } else if (!isCurrentlyOnline) {
-    color = "bg-yellow-500"
-    showPing = false
-    tooltip = `Timeout: last block missed (${validator.missed} missed in 24hr)`
-  }
-
-  return (
-    <TooltipProvider delayDuration={0}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="relative flex h-2.5 w-2.5 cursor-help">
-            {showPing && (
-              <span className="animate-ping absolute h-full w-full rounded-full bg-emerald-500 opacity-75" />
-            )}
-            <span className={`relative rounded-full h-2.5 w-2.5 ${color}`} />
-          </span>
-        </TooltipTrigger>
-        <TooltipContent side="top" className="text-[13px]">
-          {tooltip}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
-}
-
-function UptimeBar({ blocks, isDark, showLastFinalized = false }: { blocks: Block[]; isDark: boolean; showLastFinalized?: boolean }) {
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
-  const blockRefs = useRef<(HTMLDivElement | null)[]>([])
-
-  if (blocks.length === 0) return null
-
-  const display: Block[] = []
-  for (let i = 0; i < DISPLAY_BLOCKS - blocks.length; i++) display.push({ height: null, round: 0, status: "no-data" })
-  display.push(...blocks)
-
-  let lastFinalizedIndex = -1
-  if (showLastFinalized) {
-    for (let i = display.length - 1; i >= 0; i--) {
-      if (display[i].status === "finalized") {
-        lastFinalizedIndex = i
-        break
-      }
+    open,
+    close,
+    // A tap keeps it open until the next tap elsewhere
+    bind: {
+      onPointerEnter: () => setOpen(true),
+      onPointerLeave: (e: React.PointerEvent) => { if (e.pointerType !== "touch") setOpen(false) },
+      onFocus: () => setOpen(true),
+      onBlur: close
     }
   }
+}
 
-  const hoveredBlock = hoveredIndex !== null ? display[hoveredIndex] : null
-  const isHoveredLastFinalized = hoveredIndex === lastFinalizedIndex
+function health(v: ValidatorState): { mark: string; text: string } {
+  if (v.blocks.length === 0 || v.height === 0) return { mark: "none", text: "No data available" }
+  if (v.blocks[v.blocks.length - 1].status === "finalized") return { mark: "", text: "Validator is online" }
+  if (v.missed >= 50) return { mark: "crit", text: `Critical: ${v.missed} blocks missed in 24hr` }
+  return { mark: "warn", text: `Timeout: last block missed (${v.missed} missed in 24hr)` }
+}
 
-  // Calculate tooltip position relative to container
-  let tooltipLeft = 0
-  if (hoveredIndex !== null && blockRefs.current[hoveredIndex] && containerRef.current) {
-    const blockRect = blockRefs.current[hoveredIndex]!.getBoundingClientRect()
-    const containerRect = containerRef.current.getBoundingClientRect()
-    tooltipLeft = blockRect.left - containerRect.left + blockRect.width / 2
+function StatusDot({ validator }: { validator: ValidatorState }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const tip = useTip()
+  const { mark, text } = health(validator)
+  return (
+    <>
+      <span ref={ref} className={`dot ${mark}`} role="img" aria-label={text} {...tip.bind} />
+      {tip.open && <Tip anchor={() => ref.current} onClose={tip.close}>{text}</Tip>}
+    </>
+  )
+}
+
+function RoundsRow({ validator: v }: { validator: ValidatorState }) {
+  const [at, setAt] = useState<number | null>(null)
+  const close = useCallback(() => setAt(null), [])
+  const stripRef = useRef<HTMLDivElement>(null)
+  const nameRef = useRef<HTMLSpanElement>(null)
+
+  const lastFinalized = v.blocks.findLastIndex(b => b.status === "finalized")
+  const rounds: { state: RoundState; block?: Block }[] = [
+    ...Array.from({ length: DISPLAY_BLOCKS - v.blocks.length }, () => ({ state: "none" as const })),
+    ...v.blocks.map((block, i) => ({ state: i === lastFinalized ? "last" as const : block.status, block }))
+  ]
+  const missed = v.blocks.filter(b => b.status === "missed").length
+  const shown = at !== null ? rounds[at] : null
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const from = at ?? DISPLAY_BLOCKS
+    const to = ({ ArrowLeft: from - 1, ArrowRight: from + 1, Home: 0, End: DISPLAY_BLOCKS - 1 } as Record<string, number>)[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    setAt(Math.min(DISPLAY_BLOCKS - 1, Math.max(0, to)))
   }
 
   return (
-    <div className="relative" onMouseLeave={() => setHoveredIndex(null)}>
-      <div
-        ref={containerRef}
-        className={`flex gap-[2px] h-6 rounded-lg overflow-hidden p-1 ${isDark ? "bg-zinc-900/50" : "bg-zinc-100"}`}
-      >
-        {display.map((block, i) => {
-          const isLastFinalized = i === lastFinalizedIndex
-          return (
-            <div
-              key={i}
-              ref={(el) => { blockRefs.current[i] = el }}
-              onMouseEnter={() => setHoveredIndex(i)}
-              className={`flex-1 rounded-[3px] transition-all duration-200 cursor-pointer hover:scale-y-110 ${
-                isLastFinalized
-                  ? "bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.4)]"
-                  : block.status === "finalized"
-                  ? "bg-emerald-500"
-                  : block.status === "missed"
-                  ? "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.3)]"
-                  : isDark
-                  ? "bg-zinc-800/60"
-                  : "bg-zinc-200"
-              }`}
-            />
-          )
-        })}
+    <div className="row">
+      <div className="who">
+        <StatusDot validator={v} />
+        <b>{v.name}</b>
+        <span className="mute" ref={nameRef}>{v.moniker}</span>
       </div>
-      {hoveredBlock && (
-        <div
-          className={`absolute bottom-full mb-2 z-50 rounded-md border px-3 py-1.5 text-[13px] shadow-xl backdrop-blur-sm pointer-events-none ${isDark ? "bg-zinc-900/95 border-zinc-700/50 text-white" : "bg-white/95 border-zinc-200 text-zinc-900"}`}
-          style={{ left: tooltipLeft, transform: "translateX(-50%)" }}
-        >
-          {hoveredBlock.status === "no-data" ? (
-            <span className={isDark ? "text-zinc-500" : "text-zinc-400"}>No Data</span>
-          ) : (
-            <div className="space-y-1.5 py-0.5">
-              <div className="flex items-center gap-3">
-                <span className={`text-[11px] uppercase tracking-wider font-medium ${isDark ? "text-zinc-500" : "text-zinc-400"}`}>Height</span>
-                <span className={`font-mono text-[12px] ${isDark ? "text-zinc-200" : "text-zinc-800"}`}>{hoveredBlock.height !== null ? hoveredBlock.height.toLocaleString() : 'N/A'}</span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className={`text-[11px] uppercase tracking-wider font-medium ${isDark ? "text-zinc-500" : "text-zinc-400"}`}>Round</span>
-                <div className="flex items-center gap-2">
-                  <span className={`font-mono text-[12px] ${isDark ? "text-zinc-200" : "text-zinc-800"}`}>{hoveredBlock.round.toLocaleString()}</span>
-                  <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold uppercase tracking-wide whitespace-nowrap ${
-                    hoveredBlock.status === "finalized"
-                      ? "bg-indigo-500 text-white"
-                      : "bg-red-500 text-white"
-                  }`}>
-                    {hoveredBlock.status === "finalized" ? (isHoveredLastFinalized ? "Last Finalized" : "Finalized") : "Missed"}
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
+      <div
+        className="strip"
+        ref={stripRef}
+        tabIndex={0}
+        role="group"
+        aria-label={`${v.name}, last ${DISPLAY_BLOCKS} rounds: ${v.blocks.length - missed} finalized, ${missed} missed, ${DISPLAY_BLOCKS - v.blocks.length} no data`}
+        onPointerLeave={(e) => { if (e.pointerType !== "touch") close() }}
+        onFocus={(e) => { if (e.currentTarget.matches(":focus-visible")) setAt(DISPLAY_BLOCKS - 1) }}
+        onBlur={close}
+        onKeyDown={onKeyDown}
+      >
+        {rounds.map((r, i) => (
+          <div key={i} className={`cell ${r.state}${i === at ? " on" : ""}`} onPointerEnter={() => setAt(i)}>
+            <i className="mark" />
+          </div>
+        ))}
+      </div>
+      {at !== null && shown && (
+        <Tip anchor={() => stripRef.current?.children[at]} after={nameRef} onClose={close}>
+          <div className="round">
+            <b className={shown.state}><i className="mark" />{ROUND_LABEL[shown.state]}</b>
+            {shown.block && (
+              <>
+                <span>Height<em>{shown.block.height !== null ? formatNumber(shown.block.height) : "N/A"}</em></span>
+                <span>Round<em>{formatNumber(shown.block.round)}</em></span>
+              </>
+            )}
+          </div>
+        </Tip>
       )}
     </div>
   )
 }
 
-function RpcDisplay({ rpcs, isDark }: { rpcs: RpcState[]; isDark: boolean }) {
-  if (rpcs.length === 0) return <span className="text-zinc-500">-</span>
-  const online = rpcs.filter(r => r.isOnline).length
-  const color = online === rpcs.length ? "text-emerald-500" : online > 0 ? "text-yellow-500" : "text-red-500"
+const formatNumber = (n: number) => n.toLocaleString("en-US")
+
+function Stat({ label, className = "", title, children }: {
+  label: string
+  className?: string
+  title?: string
+  children: React.ReactNode
+}) {
   return (
-    <TooltipProvider delayDuration={0}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className={`font-mono text-[15px] font-bold cursor-help ${color}`}>{online}/{rpcs.length}</span>
-        </TooltipTrigger>
-        <TooltipContent
-          side="top"
-          className={`text-[13px] ${isDark ? "bg-zinc-900 border-zinc-800 text-white" : "bg-white border-zinc-200 text-zinc-900"}`}
-        >
-          <div className="space-y-1">
-            {rpcs.map((r, i) => (
-              <div key={i} className="flex items-center gap-2">
-                <div className={`w-1.5 h-1.5 rounded-full ${r.isOnline ? "bg-emerald-500" : "bg-red-500"}`} />
-                <span className={isDark ? "text-white" : "text-zinc-900"}>{r.name}</span>
-                {r.isPrimary && <span className={isDark ? "text-zinc-400" : "text-zinc-500"} style={{ fontSize: '11px' }}>(Primary)</span>}
-              </div>
+    <div>
+      <dt>{label}</dt>
+      <dd className={className} title={title}>{children}</dd>
+    </div>
+  )
+}
+
+function RpcStat({ rpcs }: { rpcs: RpcState[] }) {
+  const ref = useRef<HTMLButtonElement>(null)
+  const tip = useTip()
+  if (rpcs.length === 0) return <Stat label="RPC" className="mute">-</Stat>
+
+  const online = rpcs.filter(r => r.isOnline).length
+  return (
+    <Stat label="RPC" className={online === rpcs.length ? "" : online > 0 ? "warn-t" : "bad"}>
+      <button type="button" className="rpc" ref={ref} {...tip.bind}>{online}/{rpcs.length}</button>
+      {tip.open && (
+        <Tip anchor={() => ref.current} onClose={tip.close}>
+          <div className="rpcs">
+            {rpcs.map((r) => (
+              <React.Fragment key={r.url}>
+                <span>{r.name}{r.isPrimary && <small>Primary</small>}</span>
+                <span className={r.isOnline ? "mute" : "bad"}>{r.isOnline ? "Online" : "Offline"}</span>
+              </React.Fragment>
             ))}
           </div>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+        </Tip>
+      )}
+    </Stat>
+  )
+}
+
+// Hidden when the Foundation does not list the validator.
+function NodeSyncStat({ foundation }: { foundation?: FoundationStatus }) {
+  if (!foundation) return null
+  const [text, className] =
+    foundation.in_sync === null ? ["No metrics", "mute"] : foundation.in_sync ? ["In sync", ""] : ["Out of sync", "bad"]
+  return isStale(foundation)
+    ? <Stat label="Node Sync" className="mute" title={`Last updated ${new Date(foundation.generated_at * 1000).toUTCString()}`}>{text}</Stat>
+    : <Stat label="Node Sync" className={className}>{text}</Stat>
+}
+
+function ValidatorCard({ validator: v, rpcs, foundation: f, showMoniker }: {
+  validator: ValidatorState
+  rpcs: RpcState[]
+  foundation?: FoundationStatus
+  showMoniker: boolean
+}) {
+  const live = v.height > 0
+  const uptime = live ? v.uptime : null
+  const updateTo = f && !isStale(f) && f.reasons.includes("wrong_version") ? f.expected_version : null
+  return (
+    <article className="surface card">
+      <h2>
+        {v.name}
+        {showMoniker && <span>{v.moniker}</span>}
+        {v.status !== "unknown" && (
+          <span className={`set ${v.status === "active" ? "" : "bad"}`}>{v.status === "active" ? "Active" : "Inactive"}</span>
+        )}
+        {updateTo && <span className="set warn-t">Update to {updateTo}</span>}
+      </h2>
+      <dl className="cols">
+        <Stat label="Block Height">{live ? formatNumber(v.height) : "-"}</Stat>
+        <Stat label="Validator Uptime (24h)" className={uptime === null ? "mute" : uptime >= 99 ? "" : uptime >= 95 ? "warn-t" : "bad"}>
+          {uptime === null ? "-" : `${uptime.toFixed(2)}%`}
+        </Stat>
+        <Stat label="Missed Blocks" className={uptime !== null && v.missed > 0 ? "bad" : ""}>
+          {uptime === null ? "-" : formatNumber(v.missed)}
+        </Stat>
+        <RpcStat rpcs={rpcs} />
+        <NodeSyncStat foundation={f} />
+      </dl>
+    </article>
+  )
+}
+
+function Header({ error }: { error: string | null }) {
+  const { resolvedTheme, setTheme } = useTheme()
+  return (
+    <header>
+      <h1>Monadoring Dashboard</h1>
+      {error && <span className="error">{error}</span>}
+      <div className="tools">
+        <ul className="legend">
+          {(Object.keys(ROUND_LABEL) as RoundState[]).map((s) => (
+            <li key={s} className={s}><i className="mark" />{ROUND_LABEL[s]}</li>
+          ))}
+        </ul>
+        <button className="icon-btn" type="button" aria-label="Switch theme" onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>
+          <svg className="sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+          </svg>
+          <svg className="moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+  )
+}
+
+function Footer() {
+  return (
+    <footer>
+      <a href="https://monval.huginn.tech/monad-validator-api" target="_blank" rel="noopener noreferrer">Validator API</a>
+      <a href="https://github.com/Huginn-Tech/monadoring" target="_blank" rel="noopener noreferrer">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 0C5.374 0 0 5.373 0 12c0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23A11.5 11.5 0 0 1 12 5.803c1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576C20.566 21.797 24 17.3 24 12c0-6.627-5.373-12-12-12Z" />
+        </svg>
+        GitHub
+      </a>
+    </footer>
   )
 }
 
 // ============ MAIN ============
 export function ValidatorDashboard() {
-  const { theme, toggleTheme } = useTheme()
-  const isDark = theme === "dark"
-
   const [state, setState] = useState<DashboardState>({
     validators: [],
     mainnetRpcs: [],
@@ -283,6 +353,20 @@ export function ValidatorDashboard() {
     loading: true,
     error: null
   })
+
+  // Kept when a request fails; the card greys it once it is too old
+  const [foundation, setFoundation] = useState<FoundationByNetwork | null>(null)
+  useEffect(() => {
+    const load = async () => {
+      try {
+        const res = await fetch("/foundation")
+        if (res.ok) setFoundation(await res.json())
+      } catch {}
+    }
+    load()
+    const interval = setInterval(load, FOUNDATION_POLL_INTERVAL)
+    return () => clearInterval(interval)
+  }, [])
 
   const mainnetRpcConfigs = useMemo(() => parseRpcConfig(CONFIG.mainnetRpcs), [])
   const testnetRpcConfigs = useMemo(() => parseRpcConfig(CONFIG.testnetRpcs), [])
@@ -445,61 +529,31 @@ export function ValidatorDashboard() {
         fetchCurrentHeight("testnet")
       ])
 
+      const load = async (id: string, network: "mainnet" | "testnet", height: number): Promise<ValidatorState> => {
+        const [histData, uptimeData] = await Promise.all([
+          fetchHistory(id, network, DISPLAY_BLOCKS),
+          fetchUptimeStats(id, network)
+        ])
+        return {
+          id,
+          network,
+          name: network === "mainnet" ? "Monad Mainnet" : "Monad Testnet",
+          moniker: histData?.validatorName || "-",
+          height,
+          uptime: uptimeData?.uptime_percent ?? null,
+          missed: uptimeData?.timeout_count || 0,
+          blocks: (histData?.history ?? []).slice(0, DISPLAY_BLOCKS).reverse().map(h => ({
+            height: h.height,
+            round: h.round,
+            status: h.status === "timeout" ? "missed" : "finalized"
+          })),
+          status: uptimeData?.status ?? "unknown"
+        }
+      }
+
       const validators: ValidatorState[] = []
-
-      for (const id of mainnetIds) {
-        const [histData, uptimeData] = await Promise.all([
-          fetchHistory(id, "mainnet", DISPLAY_BLOCKS),
-          fetchUptimeStats(id, "mainnet")
-        ])
-
-        const blocks: Block[] = histData?.history
-          ? [...histData.history].reverse().map(h => ({
-              height: h.height,
-              round: h.round,
-              status: (h.status === "timeout" ? "missed" : "finalized") as BlockStatus
-            }))
-          : []
-
-        validators.push({
-          id,
-          network: "mainnet",
-          name: "Monad Mainnet",
-          moniker: histData?.validatorName || "-",
-          height: mainnetHeight,
-          uptime: uptimeData?.uptime_percent || 0,
-          missed: uptimeData?.timeout_count || 0,
-          blocks,
-          status: uptimeData?.status ?? "unknown"
-        })
-      }
-
-      for (const id of testnetIds) {
-        const [histData, uptimeData] = await Promise.all([
-          fetchHistory(id, "testnet", DISPLAY_BLOCKS),
-          fetchUptimeStats(id, "testnet")
-        ])
-
-        const blocks: Block[] = histData?.history
-          ? [...histData.history].reverse().map(h => ({
-              height: h.height,
-              round: h.round,
-              status: (h.status === "timeout" ? "missed" : "finalized") as BlockStatus
-            }))
-          : []
-
-        validators.push({
-          id,
-          network: "testnet",
-          name: "Monad Testnet",
-          moniker: histData?.validatorName || "-",
-          height: testnetHeight,
-          uptime: uptimeData?.uptime_percent || 0,
-          missed: uptimeData?.timeout_count || 0,
-          blocks,
-          status: uptimeData?.status ?? "unknown"
-        })
-      }
+      for (const id of mainnetIds) validators.push(await load(id, "mainnet", mainnetHeight))
+      for (const id of testnetIds) validators.push(await load(id, "testnet", testnetHeight))
 
       if (testnetIds.length === 0) {
         validators.push({
@@ -508,7 +562,7 @@ export function ValidatorDashboard() {
           name: "Monad Testnet",
           moniker: "-",
           height: 0,
-          uptime: 0,
+          uptime: null,
           missed: 0,
           blocks: [],
           status: "unknown"
@@ -582,180 +636,29 @@ export function ValidatorDashboard() {
   }, [fetchData])
 
   if (state.loading && state.validators.length === 0) {
-    return (
-      <div className={`min-h-screen flex items-center justify-center ${isDark ? "bg-black" : "bg-zinc-50"}`}>
-        <RefreshCw className="w-5 h-5 text-zinc-500 animate-spin" />
-      </div>
-    )
+    return <div className="loading" role="status" aria-label="Loading" />
   }
 
-  const mainnet = state.validators.filter(v => v.network === "mainnet")
-  const testnet = state.validators.filter(v => v.network === "testnet")
-
   return (
-    <div className={`min-h-screen font-normal ${isDark ? "bg-black text-zinc-100" : "bg-zinc-50 text-zinc-900"}`}>
-      <div className="max-w-4xl mx-auto px-6 py-8">
-        {/* Header */}
-        <header className="flex items-center justify-between mb-10">
-          <div className="flex items-center gap-4">
-            <h1 className={`text-[22px] font-semibold tracking-tight ${isDark ? "text-white" : "text-zinc-900"}`}>Monadoring Dashboard</h1>
-            {state.error && <span className="text-[13px] text-red-500">{state.error}</span>}
-          </div>
-          <div className="flex items-center gap-6">
-            <StatusLegend isDark={isDark} />
-            <button
-              onClick={toggleTheme}
-              className={`p-2 rounded-lg transition-colors ${isDark ? "hover:bg-zinc-900" : "hover:bg-zinc-100"}`}
-            >
-              {isDark ? <Sun className="w-4 h-4 text-zinc-400" /> : <Moon className="w-4 h-4 text-zinc-600" />}
-            </button>
-          </div>
-        </header>
-
-        {/* Uptime Bars */}
-        <section className={`rounded-xl border p-6 mb-8 ${isDark ? "bg-zinc-900/30 border-zinc-800/60" : "bg-white border-zinc-200"}`}>
-          <div className="space-y-5">
-            {mainnet.map(v => (
-              <div key={`bar-${v.network}-${v.id}`}>
-                <div className="flex items-center gap-2 mb-3">
-                  <ValidatorStatusIndicator validator={v} />
-                  <span className={`text-[15px] font-medium tracking-tight ${isDark ? "text-white" : "text-zinc-900"}`}>{v.name}</span>
-                  <span className={`text-[15px] ${isDark ? "text-white" : "text-zinc-900"}`}>- ({v.moniker})</span>
-                </div>
-                <UptimeBar blocks={v.blocks} isDark={isDark} showLastFinalized={true} />
-              </div>
-            ))}
-            {testnet.map(v => (
-              <div key={`bar-${v.network}-${v.id}`}>
-                <div className="flex items-center gap-2 mb-3">
-                  <ValidatorStatusIndicator validator={v} />
-                  <span className={`text-[15px] font-medium tracking-tight ${isDark ? "text-white" : "text-zinc-900"}`}>{v.name}</span>
-                  <span className={`text-[15px] ${isDark ? "text-white" : "text-zinc-900"}`}>- ({v.moniker})</span>
-                </div>
-                <UptimeBar blocks={v.blocks} isDark={isDark} showLastFinalized={true} />
-              </div>
-            ))}
-          </div>
+    <div className="wrap">
+      <Header error={state.error} />
+      <main>
+        <section className="surface rounds" aria-label={`Last ${DISPLAY_BLOCKS} rounds`}>
+          {state.validators.map(v => <RoundsRow key={`${v.network}-${v.id}`} validator={v} />)}
         </section>
-
-        {/* Network Stats Cards */}
-        <section className="grid gap-4 mb-10">
-          {[
-            { id: "mainnet", name: "Monad Mainnet", validators: mainnet, rpcs: state.mainnetRpcs },
-            { id: "testnet", name: "Monad Testnet", validators: testnet, rpcs: state.testnetRpcs },
-          ].filter(n => n.validators.length > 0).flatMap((network) => {
-            const showValidatorName = network.validators.length > 1
-            return network.validators.map((v) => (
-              <div
-                key={`card-${v.network}-${v.id}`}
-                className={`rounded-xl border px-5 py-4 transition-all ${
-                  isDark
-                    ? "bg-zinc-900/40 border-zinc-800/60 hover:border-zinc-700/60"
-                    : "bg-white border-zinc-200 hover:border-zinc-300"
-                }`}
-              >
-                {/* Card Header */}
-                <div className="flex items-center gap-3 mb-3">
-                  <span className={`text-[18px] font-semibold ${isDark ? "text-white" : "text-zinc-900"}`}>
-                    {network.name}{showValidatorName ? ` - ${v.moniker}` : ""}
-                  </span>
-                  {v.status !== "unknown" && (
-                    <span className={`text-[13px] px-2 py-0.5 rounded-full font-medium ${
-                      v.status === "active"
-                        ? isDark ? "bg-emerald-500/10 text-emerald-400" : "bg-emerald-50 text-emerald-600"
-                        : isDark ? "bg-red-500/10 text-red-400" : "bg-red-50 text-red-600"
-                    }`}>
-                      {v.status === "active" ? "Active" : "Inactive"}
-                    </span>
-                  )}
-                </div>
-
-                {/* Stats */}
-                <div className="flex justify-between">
-                  <div className="text-left">
-                    <div className={`text-[11px] uppercase tracking-wide mb-1 ${isDark ? "text-zinc-500" : "text-zinc-600"}`}>
-                      Block Height
-                    </div>
-                    <div className={`text-[15px] font-bold tabular-nums ${isDark ? "text-zinc-200" : "text-zinc-700"}`}>
-                      {v.height > 0 ? v.height.toLocaleString() : "-"}
-                    </div>
-                  </div>
-
-                  <div className="text-center">
-                    <div className={`text-[11px] uppercase tracking-wide mb-1 ${isDark ? "text-zinc-500" : "text-zinc-600"}`}>
-                      Validator Uptime (24h)
-                    </div>
-                    <div className={`text-[15px] font-bold tabular-nums ${
-                      v.height > 0
-                        ? v.uptime >= 99
-                          ? "text-emerald-400"
-                          : v.uptime >= 95
-                            ? "text-yellow-400"
-                            : "text-red-400"
-                        : isDark ? "text-zinc-600" : "text-zinc-400"
-                    }`}>
-                      {v.height > 0 ? `${v.uptime.toFixed(2)}%` : "-"}
-                    </div>
-                  </div>
-
-                  <div className="text-center">
-                    <div className={`text-[11px] uppercase tracking-wide mb-1 ${isDark ? "text-zinc-500" : "text-zinc-600"}`}>
-                      Missed Blocks
-                    </div>
-                    <div className={`text-[15px] font-bold tabular-nums ${
-                      v.height > 0 && v.missed > 0
-                        ? "text-red-400"
-                        : isDark ? "text-zinc-200" : "text-zinc-700"
-                    }`}>
-                      {v.height > 0 ? v.missed : "-"}
-                    </div>
-                  </div>
-
-                  <div className="text-right">
-                    <div className={`text-[11px] uppercase tracking-wide mb-1 ${isDark ? "text-zinc-500" : "text-zinc-600"}`}>
-                      RPC
-                    </div>
-                    <div className="text-[15px]">
-                      {network.rpcs.length > 0 ? (
-                        <RpcDisplay rpcs={network.rpcs} isDark={isDark} />
-                      ) : (
-                        <span className="text-zinc-500">-</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ))
-          })}
+        <section aria-label="Validators">
+          {state.validators.map(v => (
+            <ValidatorCard
+              key={`${v.network}-${v.id}`}
+              validator={v}
+              rpcs={v.network === "mainnet" ? state.mainnetRpcs : state.testnetRpcs}
+              foundation={foundation?.[v.network][v.id]}
+              showMoniker={state.validators.filter(o => o.network === v.network).length > 1}
+            />
+          ))}
         </section>
-
-        {/* Footer */}
-        <footer className="flex flex-col items-center gap-5 pt-4">
-          <a
-            href="https://monval.huginn.tech/monad-validator-api"
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`px-5 py-2.5 text-[15px] font-medium rounded-lg border transition-all ${
-              isDark
-                ? "border-zinc-800 hover:border-zinc-700 bg-zinc-900/50 hover:bg-zinc-800/50 text-zinc-300 hover:text-white"
-                : "border-zinc-200 hover:border-zinc-300 bg-white hover:bg-zinc-50 text-zinc-600 hover:text-zinc-900"
-            }`}
-          >
-            <span className="font-mono">[VALIDATOR API]</span>
-          </a>
-          <div className={`w-full max-w-xs h-px ${isDark ? "bg-zinc-800/50" : "bg-zinc-200"}`} />
-          <a
-            href="https://github.com/Huginn-Tech/monadoring"
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`p-2.5 rounded-lg transition-all ${isDark ? "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/50" : "text-zinc-400 hover:text-zinc-600 hover:bg-zinc-100"}`}
-          >
-            <svg viewBox="0 0 24 24" className="w-5 h-5" fill="currentColor">
-              <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z" />
-            </svg>
-          </a>
-        </footer>
-      </div>
+      </main>
+      <Footer />
     </div>
   )
 }

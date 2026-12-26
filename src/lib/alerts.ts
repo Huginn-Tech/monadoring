@@ -52,7 +52,7 @@ interface StatusChangePayload {
 }
 
 // One line per change, shared by every channel; bold differs per channel.
-function statusChangeLine(
+export function statusChangeLine(
   payload: StatusChangePayload,
   bold: (s: string) => string
 ): { text: string; color: number } {
@@ -480,82 +480,58 @@ export async function sendLifecycleNotifications(
   }
 }
 
-// Validator set status change - Telegram
-export async function sendTelegramStatusChange(
-  botToken: string,
-  chatId: string,
-  payload: StatusChangePayload
-): Promise<boolean> {
-  if (!botToken || !chatId) return false
-
-  const { text } = statusChangeLine(payload, (s) => `*${s}*`)
-
-  return telegramSend(botToken, chatId, text, 'Telegram status change alert')
+// Chat channels an alert goes to; the unconfigured ones are undefined.
+export interface ChatTargets {
+  telegram?: { botToken: string; chatId: string }
+  discord?: { webhookUrl: string }
+  slack?: { webhookUrl: string }
 }
 
-// Validator set status change - Discord
-export async function sendDiscordStatusChange(
-  webhookUrl: string,
-  payload: StatusChangePayload
-): Promise<boolean> {
-  if (!webhookUrl) return false
-
-  const { text: description, color } = statusChangeLine(payload, (s) => `**${s}**`)
-
-  const embed = {
-    embeds: [{
-      description,
-      color,
-      footer: { text: 'Monadoring' },
-      timestamp: new Date().toISOString()
-    }]
-  }
-
+async function postWebhook(url: string, body: unknown, label: string): Promise<boolean> {
   try {
-    const res = await fetch(webhookUrl, {
+    const res = await fetch(url, {
       method: 'POST',
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(embed)
+      body: JSON.stringify(body)
     })
+    if (!res.ok) console.error(`[Monadoring] ${label} rejected the message (${res.status})`)
     return res.ok
   } catch (error) {
-    console.error('Discord status change alert failed:', error)
+    console.error(`[Monadoring] ${label} failed:`, error)
     return false
   }
 }
 
-// Validator set status change - Slack
-export async function sendSlackStatusChange(
-  webhookUrl: string,
-  payload: StatusChangePayload
+// One-line message to every configured chat; false when none of them took it.
+// The line is built per channel because bold differs.
+export async function sendNotice(
+  to: ChatTargets,
+  line: (bold: (s: string) => string) => { text: string; color: number }
 ): Promise<boolean> {
-  if (!webhookUrl) return false
-
-  const line = statusChangeLine(payload, (s) => `*${s}*`)
-  const text = line.text
-  const color = `#${line.color.toString(16).padStart(6, '0')}`
-
-  try {
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        attachments: [{
-          color,
-          blocks: [
-            { type: 'section', text: { type: 'mrkdwn', text } },
-            { type: 'context', elements: [{ type: 'mrkdwn', text: 'Monadoring' }] }
-          ]
-        }]
-      })
-    })
-    return res.ok
-  } catch (error) {
-    console.error('Slack status change alert failed:', error)
-    return false
-  }
+  if (!to.telegram && !to.discord && !to.slack) return true
+  const single = line((s) => `*${s}*`)
+  const double = line((s) => `**${s}**`)
+  const sent = await Promise.all([
+    to.telegram ? telegramSend(to.telegram.botToken, to.telegram.chatId, single.text, 'Telegram notice') : false,
+    to.discord
+      ? postWebhook(to.discord.webhookUrl, {
+          embeds: [{ description: double.text, color: double.color, footer: { text: 'Monadoring' }, timestamp: new Date().toISOString() }]
+        }, 'Discord notice')
+      : false,
+    to.slack
+      ? postWebhook(to.slack.webhookUrl, {
+          attachments: [{
+            color: `#${single.color.toString(16).padStart(6, '0')}`,
+            blocks: [
+              { type: 'section', text: { type: 'mrkdwn', text: single.text } },
+              { type: 'context', elements: [{ type: 'mrkdwn', text: 'Monadoring' }] }
+            ]
+          }]
+        }, 'Slack notice')
+      : false
+  ])
+  return sent.includes(true)
 }
 
 // Telegram Alert

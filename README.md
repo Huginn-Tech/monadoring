@@ -30,7 +30,7 @@
 <details>
 <summary><strong>🖥️ Validator Dashboard</strong></summary>
 <br>
-Web dashboard running on port 3030 with dark/light theme support. Visualize your validator uptime in real-time.
+Web dashboard running on port 3030 with dark/light theme support. Shows the last 50 rounds of each validator, its 24h uptime and missed blocks, your RPCs, and whether the node is in sync.
 </details>
 
 <details>
@@ -42,7 +42,14 @@ Used to display <strong>Current Height</strong>. Auto-failover when primary goes
 <details>
 <summary><strong>🔔 Telegram, Discord & Slack Alerting (Optional)</strong></summary>
 <br>
-Get instant notifications for every missed block across Telegram, Discord, and Slack. Enable <code>RPC_ALERTS=on</code> to also monitor RPC endpoints (offline/online, failover, all RPCs down alerts).
+Get instant notifications across Telegram, Discord, and Slack for:
+<ul>
+<li>every missed block, and the recovery</li>
+<li>a change of the validator's place in the active set</li>
+<li>a node the Monad Foundation reports as out of sync, without metrics, or not on the recommended Monad version</li>
+<li>a validator API without new data for 5 minutes</li>
+</ul>
+Enable <code>RPC_ALERTS=on</code> to also monitor RPC endpoints (offline/online, failover, all RPCs down alerts).
 </details>
 
 <details>
@@ -60,7 +67,7 @@ This alerting/monitoring system <strong>does not require a Monad Node</strong>. 
 <details>
 <summary><strong>🌐 Monad Validator API</strong></summary>
 <br>
-All validator events are fetched from <a href="https://monval.huginn.tech/monad-validator-api">Monad Validator API</a>.
+All validator events are fetched from <a href="https://monval.huginn.tech/monad-validator-api">Monad Validator API</a>. Node sync and version status come from the Monad Foundation's public validator data, renewed about every five minutes.
 </details>
 
 Supports both Mainnet and Testnet.
@@ -69,7 +76,7 @@ Supports both Mainnet and Testnet.
 
 ## Quick Start
 
-**Requirements:** Node.js 22+ and npm
+**Requirements:** Node.js 22+ and npm. Run it as a regular user, not as root.
 
 ### Option 1: PM2 (Recommended)
 

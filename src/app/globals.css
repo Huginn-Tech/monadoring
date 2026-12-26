@@ -1,59 +1,128 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
-@layer base {
-  :root {
-    --background: #fafafa;
-    --foreground: #09090b;
-    --card: #ffffff;
-    --card-foreground: #09090b;
-    --popover: #ffffff;
-    --popover-foreground: #09090b;
-    --primary: #09090b;
-    --primary-foreground: #fafafa;
-    --secondary: #f4f4f5;
-    --secondary-foreground: #09090b;
-    --muted: #f4f4f5;
-    --muted-foreground: #71717a;
-    --accent: #f4f4f5;
-    --accent-foreground: #09090b;
-    --destructive: #ef4444;
-    --destructive-foreground: #fafafa;
-    --border: #e4e4e7;
-    --input: #e4e4e7;
-    --ring: #a1a1aa;
-    --radius: 0.5rem;
-  }
-
-  .dark {
-    --background: #09090b;
-    --foreground: #fafafa;
-    --card: #0c0c0f;
-    --card-foreground: #fafafa;
-    --popover: #0c0c0f;
-    --popover-foreground: #fafafa;
-    --primary: #fafafa;
-    --primary-foreground: #09090b;
-    --secondary: #18181b;
-    --secondary-foreground: #fafafa;
-    --muted: #27272a;
-    --muted-foreground: #a1a1aa;
-    --accent: #18181b;
-    --accent-foreground: #fafafa;
-    --destructive: #ef4444;
-    --destructive-foreground: #fafafa;
-    --border: #27272a;
-    --input: #27272a;
-    --ring: #d4d4d8;
-  }
+/* One grid runs through the whole page: 50 rounds, 5 stats below them, the
+   same gap in both, so stat n starts exactly under round 10(n-1)+1. */
+:root {
+  --gap: 4px;
+  --pad: 28px;
+  --strip-h: 38px;
 }
+[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0f1011; --surface: #17181a; --line: #27292c; --line-strong: #3d4044;
+  --text: #f1f2f3; --text-2: #a3a7ad; --hover: #212326; --pop: #212326;
+  --ok: #388765; --ok-dot: #3fae80; --miss: #f4554f; --last: #8680bd; --none: #666b71;
+  --bad-text: #ff7a73; --warn: #e8b04b; --warn-dot: #e8b04b; --focus: #c3c7cc;
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --page: #f4f4f3; --surface: #ffffff; --line: #e1e2e1; --line-strong: #c2c5c5;
+  --text: #17191b; --text-2: #5f6469; --hover: #f0f1f0; --pop: #ffffff;
+  --ok: #55a482; --ok-dot: #2c9268; --miss: #dc3a35; --last: #7f79c2; --none: #979ca0;
+  --bad-text: #c42b27; --warn: #8f5b00; --warn-dot: #e09a17; --focus: #33373b;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--text);
+  font: 400 14px/20px var(--font), "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
+}
+h1, h2, dl, dd { margin: 0; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 
-@layer base {
-  * {
-    @apply border-border;
-  }
-  body {
-    @apply bg-background text-foreground;
-  }
+/* 896 grid + padding + borders: a 14px round every 18px. The margin is rounded so ticks stay on whole pixels at any window width */
+.wrap { width: 100%; max-width: 1002px; margin: 0 auto; margin-left: max(0px, round(down, (100% - 1002px) / 2, 1px)); padding: 56px 24px 64px; }
+.surface { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 0 var(--pad); }
+.cols { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); column-gap: var(--gap); }
+
+/* Header */
+header { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 16px 24px; margin-bottom: 30px; }
+h1 { font-size: 21px; line-height: 28px; font-weight: 600; letter-spacing: -.012em; }
+.error { margin-right: auto; font-size: 13px; color: var(--bad-text); }
+.tools { display: flex; align-items: center; gap: 24px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0; padding: 0; list-style: none; font-size: 13px; color: var(--text-2); }
+.legend li { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.icon-btn {
+  display: grid; place-items: center; width: 34px; height: 34px; padding: 0; flex: none; cursor: pointer;
+  color: var(--text-2); background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+}
+.icon-btn:hover { color: var(--text); border-color: var(--line-strong); }
+[data-theme="dark"] .moon, [data-theme="light"] .sun { display: none; }
+
+/* A round. Every mark fills the same slot width, so gaps are always equal; the state sets colour and height */
+.mark { display: block; flex: none; width: 100%; height: 26px; border-radius: 2px; background: var(--ok); }
+.missed .mark { height: 38px; background: var(--miss); }
+.last .mark { background: var(--last); }
+.none .mark { height: 3px; border-radius: 1px; background: var(--none); }
+/* The same drawings at legend size */
+.legend .mark { width: 6px; height: 11px; border-radius: 1.5px; }
+.legend .missed .mark { height: 17px; }
+.legend .none .mark { height: 2px; border-radius: 0; }
+
+/* Rounds panel */
+.rounds { margin-bottom: 24px; padding-block: 26px 28px; }
+.row + .row { margin-top: 28px; }
+.who { display: flex; align-items: center; gap: 9px; margin-bottom: 13px; font-size: 15px; }
+.who b { font-weight: 600; }
+.dot { position: relative; width: 9px; height: 9px; border-radius: 50%; background: var(--ok-dot); flex: none; }
+.dot::after { content: ""; position: absolute; inset: -8px; }
+.dot.warn { width: 8px; height: 8px; margin-right: 1px; background: var(--warn-dot); border-radius: 1px; transform: rotate(45deg); }
+.dot.crit { background: var(--miss); border-radius: 1px; }
+.dot.none { background: none; border: 2px solid var(--none); }
+.strip { display: grid; grid-template-columns: repeat(50, minmax(0, 1fr)); column-gap: var(--gap); height: var(--strip-h); border-radius: 3px; }
+.strip:focus-visible { outline-offset: 9px; }
+.cell { position: relative; display: flex; align-items: center; height: var(--strip-h); }
+.cell::before { content: ""; position: absolute; inset: 0 calc(var(--gap) / -2); }   /* no dead space between rounds */
+.cell.on::after { content: ""; position: absolute; left: 0; right: 0; bottom: -6px; height: 2px; background: var(--text); }
+
+/* Validator cards */
+.card { padding-block: 24px 26px; }
+.card + .card { margin-top: 16px; }
+.card h2 { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -.005em; }
+.card h2 span:not(.set) { font-weight: 400; color: var(--text-2); }
+.set { padding: 0 8px; font-size: 12.5px; line-height: 20px; font-weight: 500; letter-spacing: 0; color: var(--text-2); border: 1px solid var(--line-strong); border-radius: 5px; }
+.set.bad { color: var(--bad-text); border-color: currentColor; }
+.set.warn-t { color: var(--warn); border-color: currentColor; }
+dt { font-size: 13px; line-height: 18px; color: var(--text-2); }
+dd { margin-top: 4px; font-size: 17px; line-height: 24px; font-weight: 500; letter-spacing: -.003em; }
+.bad { color: var(--bad-text); }
+.warn-t { color: var(--warn); }
+dd.bad, dd.warn-t { font-weight: 600; }
+.mute { color: var(--text-2); }
+.rpc { padding: 0; border: 0; background: none; color: inherit; font-weight: inherit; letter-spacing: inherit; line-height: inherit; cursor: default;
+  text-decoration: underline dotted var(--line-strong) 1.5px; text-underline-offset: 5px; border-radius: 2px; }
+.rpc:hover { text-decoration-color: currentColor; }
+
+/* Footer */
+footer { display: flex; justify-content: center; gap: 8px; margin-top: 36px; font-size: 14px; font-weight: 500; color: var(--text-2); }
+footer a { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 8px; }
+footer a:hover { color: var(--text); background: var(--hover); }
+
+/* Tooltip */
+.tip { position: fixed; z-index: 10; top: 0; left: 0; visibility: hidden; pointer-events: none; padding: 8px 12px; max-width: calc(100vw - 32px);
+  font-size: 13px; line-height: 18px; font-weight: 400; letter-spacing: 0; color: var(--text); white-space: nowrap;
+  background: var(--pop); border: 1px solid var(--line-strong); border-radius: 7px; box-shadow: 0 6px 18px rgb(0 0 0 / .16); }
+.tip .round { display: flex; flex-wrap: wrap; gap: 2px 16px; color: var(--text-2); }
+.tip .round b { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text); }
+.tip .round em { margin-left: 6px; font-style: normal; font-weight: 500; color: var(--text); }
+.tip .mark { width: 6px; height: 11px; border-radius: 1.5px; }
+.tip .missed .mark { height: 17px; }
+.tip .none .mark { height: 2px; }
+.tip .rpcs { display: grid; grid-template-columns: auto auto; gap: 4px 24px; }
+.tip .rpcs .bad { font-weight: 600; }
+.tip small { font-size: 12px; color: var(--text-2); margin-left: 6px; }
+
+/* First load */
+.loading { position: fixed; inset: 0; margin: auto; width: 20px; height: 20px; border: 2px solid var(--line-strong); border-top-color: var(--text-2); border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 760px) {
+  :root { --pad: 16px; --gap: 1px; }
+  .wrap { padding: 24px 16px 40px; }
+  header { flex-wrap: wrap; }
+  .tools { width: 100%; }
+  .icon-btn { position: absolute; top: -3px; right: 0; }
+  .legend { gap: 6px 14px; }
+  dl.cols { grid-template-columns: 1fr 1fr; gap: 16px 12px; }
 }
