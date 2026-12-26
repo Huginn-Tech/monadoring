@@ -1,9 +1,11 @@
 // Next.js Instrumentation - runs on server startup
 // https://nextjs.org/docs/app/building-your-application/optimizing/instrumentation
 
-import { sendLifecycleNotifications, sendRpcAlert, sendTelegramAlert, sendDiscordAlert, sendSlackAlert, sendTelegramStatusChange, sendDiscordStatusChange, sendSlackStatusChange, sendPagerDutyAlert } from '@/lib/alerts'
+import { sendLifecycleNotifications, sendRpcAlert, sendTelegramAlert, sendDiscordAlert, sendSlackAlert, sendNotice, statusChangeLine, sendPagerDutyAlert } from '@/lib/alerts'
 import type { SetState } from '@/lib/alerts'
 import { parseRpcConfig } from '@/lib/api'
+import { foundationLine, parseFoundation, trackFoundation } from '@/lib/foundation'
+import type { FoundationState } from '@/lib/foundation'
 
 let shutdownHandlersRegistered = false
 let missedBlockCheckInterval: NodeJS.Timeout | null = null
@@ -44,6 +46,18 @@ const validatorBlockStates: Map<string, ValidatorBlockState> = new Map()
 // Track where each validator stands in the active set
 const validatorStatusStates: Map<string, SetState> = new Map()
 const SET_STATES: readonly string[] = ['active', 'inactive', 'joining', 'leaving']
+
+// What the Monad Foundation reports about each validator's node
+const foundationStates: Map<string, FoundationState> = new Map()
+
+// When each network's validator API last had fresh data. Every validator alert
+// depends on it, so its silence is reported instead of passing for a healthy
+// validator.
+const API_SILENT_AFTER_MS = 5 * 60 * 1000
+const apiData = {
+  mainnet: { freshAt: 0, reported: false },
+  testnet: { freshAt: 0, reported: false }
+}
 let cachedConfig: Awaited<ReturnType<typeof getAlertConfig>> | null = null
 let rpcHealthCheckInterval: NodeJS.Timeout | null = null
 
@@ -700,11 +714,18 @@ async function checkValidatorStatus(
     const res = await fetch(`${API[network]}/validator/uptime/${validatorId}`, {
       signal: AbortSignal.timeout(15000)
     })
-
+    // An unknown validator ID is a working API too
+    if (res.status === 404) apiData[network].freshAt = Date.now()
     if (!res.ok) return
 
     const data = await res.json()
     if (!data.success || !data.uptime) return
+
+    // The newest round of any validator; an API without the field only has to answer
+    const newest = data.uptime.newest_event_timestamp
+    apiData[network].freshAt = typeof newest === 'number' ? newest * 1000 : Date.now()
+
+    await checkFoundation(validatorId, network, validatorName, data.uptime.foundation)
 
     const reported = SET_STATES.includes(data.uptime.set_state) ? data.uptime.set_state : data.uptime.status
     if (!SET_STATES.includes(reported)) return
@@ -727,27 +748,62 @@ async function checkValidatorStatus(
     const epochPart = currentEpoch !== null ? ` (Epoch ${currentEpoch})` : ''
     console.log(`[Monadoring] ${validatorName} ${networkLabel} ~ set state ${prevStatus} -> ${currentStatus}${epochPart}`)
 
-    const payload = {
+    await sendNotice(cachedConfig, (bold) => statusChangeLine({
       validator: validatorName,
       network,
       status: currentStatus,
       previous: prevStatus,
       epoch: currentEpoch ?? undefined
-    }
-
-    if (cachedConfig.telegram) {
-      await sendTelegramStatusChange(cachedConfig.telegram.botToken, cachedConfig.telegram.chatId, payload)
-    }
-    if (cachedConfig.discord) {
-      await sendDiscordStatusChange(cachedConfig.discord.webhookUrl, payload)
-    }
-    if (cachedConfig.slack) {
-      await sendSlackStatusChange(cachedConfig.slack.webhookUrl, payload)
-    }
+    }, bold))
   } catch (err) {
     if (isTimeout(err)) return
     console.error(`[Monadoring] Validator status check error for ${validatorId}:`, err)
   }
+}
+
+// Chat only: a node the Foundation flags may still be signing every round, and
+// one that is not already pages through its missed rounds.
+async function checkFoundation(
+  validatorId: string,
+  network: 'mainnet' | 'testnet',
+  validatorName: string,
+  raw: unknown
+) {
+  const status = parseFoundation(raw)
+  if (!cachedConfig || !status) return
+
+  const key = `${validatorId}-${network}`
+  const state = foundationStates.get(key) ?? { generatedAt: 0, reasons: new Map() }
+  foundationStates.set(key, state)
+  const networkLabel = network.charAt(0).toUpperCase() + network.slice(1)
+
+  for (const notice of trackFoundation(state, status)) {
+    console.log(`[Monadoring] ${validatorName} ${networkLabel} ~ Foundation status ${notice.reason} ${notice.cleared ? 'cleared' : 'reported'}`)
+    const sent = await sendNotice(cachedConfig, (bold) => ({
+      text: foundationLine(notice, `${networkLabel} validator ${bold(validatorName)}`, status.expected_version, bold),
+      color: notice.cleared ? 0x22c55e : 0xf97316
+    }))
+    // Not delivered: still due at the next publication
+    const reason = state.reasons.get(notice.reason)
+    if (sent && reason) reason.reported = !notice.cleared
+  }
+}
+
+async function checkApiData(network: 'mainnet' | 'testnet') {
+  if (!cachedConfig) return
+  const api = apiData[network]
+  const now = Date.now()
+  if (api.freshAt === 0) api.freshAt = now // no answer yet: count from here
+
+  const silent = now - api.freshAt >= API_SILENT_AFTER_MS
+  if (silent === api.reported) return
+
+  const networkLabel = network.charAt(0).toUpperCase() + network.slice(1)
+  console.warn(`[Monadoring] ${networkLabel} validator API ${silent ? 'has no new data' : 'is back'}`)
+  const sent = await sendNotice(cachedConfig, (bold) => silent
+    ? { text: `🔴 No new data from the ${bold(`${networkLabel} validator API`)} for 5 minutes. Missed rounds are not reported until it is back`, color: 0xef4444 }
+    : { text: `🟢 ${bold(`${networkLabel} validator API`)} is back`, color: 0x22c55e })
+  if (sent) api.reported = silent
 }
 
 async function fetchEpoch(network: 'mainnet' | 'testnet'): Promise<number | null> {
@@ -775,24 +831,19 @@ async function fetchEpoch(network: 'mainnet' | 'testnet'): Promise<number | null
 async function runMissedBlockCheck() {
   if (!cachedConfig) return
 
-  const mainnetValidators = (process.env.MAINNET_VALIDATORS || '').split(',').map(s => s.trim()).filter(Boolean)
-  const testnetValidators = (process.env.TESTNET_VALIDATORS || '').split(',').map(s => s.trim()).filter(Boolean)
+  const configured = { mainnet: process.env.MAINNET_VALIDATORS, testnet: process.env.TESTNET_VALIDATORS }
 
-  const mainnetEpoch = mainnetValidators.length > 0 ? await fetchEpoch('mainnet') : null
-  const testnetEpoch = testnetValidators.length > 0 ? await fetchEpoch('testnet') : null
+  for (const network of ['mainnet', 'testnet'] as const) {
+    const validatorIds = (configured[network] || '').split(',').map(s => s.trim()).filter(Boolean)
+    if (validatorIds.length === 0) continue
 
-  // Check mainnet validators
-  for (const validatorId of mainnetValidators) {
-    const name = (await getValidatorName('mainnet', validatorId)) || validatorId
-    await checkValidatorMissedBlocks(validatorId, 'mainnet', name)
-    await checkValidatorStatus(validatorId, 'mainnet', name, mainnetEpoch)
-  }
-
-  // Check testnet validators
-  for (const validatorId of testnetValidators) {
-    const name = (await getValidatorName('testnet', validatorId)) || validatorId
-    await checkValidatorMissedBlocks(validatorId, 'testnet', name)
-    await checkValidatorStatus(validatorId, 'testnet', name, testnetEpoch)
+    const epoch = await fetchEpoch(network)
+    for (const validatorId of validatorIds) {
+      const name = (await getValidatorName(network, validatorId)) || validatorId
+      await checkValidatorMissedBlocks(validatorId, network, name)
+      await checkValidatorStatus(validatorId, network, name, epoch)
+    }
+    await checkApiData(network)
   }
 }
 

@@ -19,6 +19,8 @@ export interface UptimeStats {
   last_round: number
   last_block_height: number | null
   status?: ValidatorStatus
+  /** Node status from the Monad Foundation; read it with parseFoundation. */
+  foundation?: unknown
 }
 
 export interface HistoryEvent {
